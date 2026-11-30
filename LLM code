@@ -1,0 +1,219 @@
+import numpy as np
+import tensorflow as tf
+
+# ------------------------------------------------------------------
+# Settings
+# ------------------------------------------------------------------
+SEQUENCE_LENGTH = 64
+EMBEDDING_DIM = 128
+NUM_HEADS = 4
+FF_DIM = 256
+
+BATCH_SIZE = 32
+EPOCHS = 5            # was 0, so the model never trained
+LEARNING_RATE = 0.001
+
+# ------------------------------------------------------------------
+# Load and encode the dataset
+# ------------------------------------------------------------------
+with open("text.txt", "r", encoding="utf-8") as f:
+    text = f.read()
+
+vocab = sorted(set(text))
+vocab_size = len(vocab)
+
+char_to_id = {char: i for i, char in enumerate(vocab)}
+id_to_char = {i: char for i, char in enumerate(vocab)}
+
+encoded = np.array([char_to_id[c] for c in text], dtype=np.int32)
+
+print("Dataset characters:", len(text))
+print("Vocabulary size:", vocab_size)
+print("Encoded length:", len(encoded))
+
+# ------------------------------------------------------------------
+# Build training sequences (input -> next-character target)
+# ------------------------------------------------------------------
+X = []
+Y = []
+
+for i in range(len(encoded) - SEQUENCE_LENGTH):
+    input_sequence = encoded[i:i + SEQUENCE_LENGTH]
+    target_sequence = encoded[i + 1:i + SEQUENCE_LENGTH + 1]
+    X.append(input_sequence)
+    Y.append(target_sequence)
+
+X = np.array(X, dtype=np.int32)
+Y = np.array(Y, dtype=np.int32)
+
+print("X shape:", X.shape)
+print("Y shape:", Y.shape)
+
+
+# ------------------------------------------------------------------
+# Layers
+# ------------------------------------------------------------------
+class PositionalEmbedding(tf.keras.layers.Layer):
+
+    def __init__(self, vocab_size, embedding_dim, max_length):
+        super().__init__()
+
+        self.token_embedding = tf.keras.layers.Embedding(
+            input_dim=vocab_size,
+            output_dim=embedding_dim
+        )
+
+        # Positions go from 0 to max_length - 1, so input_dim = max_length
+        self.position_embedding = tf.keras.layers.Embedding(
+            input_dim=max_length,
+            output_dim=embedding_dim
+        )
+
+        self.max_length = max_length
+
+    def call(self, x):
+        sequence_length = tf.shape(x)[1]
+
+        positions = tf.range(start=0, limit=sequence_length, delta=1)
+
+        token_embeddings = self.token_embedding(x)
+        position_embeddings = self.position_embedding(positions)
+
+        return token_embeddings + position_embeddings
+
+
+class TransformerBlock(tf.keras.layers.Layer):
+
+    def __init__(self, embedding_dim, num_heads, ff_dim):
+        super().__init__()
+
+        self.attention = tf.keras.layers.MultiHeadAttention(
+            num_heads=num_heads,
+            key_dim=embedding_dim // num_heads
+        )
+
+        self.feed_forward = tf.keras.Sequential([
+            tf.keras.layers.Dense(ff_dim, activation="gelu"),
+            tf.keras.layers.Dense(embedding_dim)
+        ])
+
+        self.norm1 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.norm2 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+
+    def call(self, x):
+        attention_output = self.attention(
+            query=x,
+            value=x,
+            key=x,
+            use_causal_mask=True   # model cannot look at future characters
+        )
+
+        x = self.norm1(x + attention_output)
+
+        ff_output = self.feed_forward(x)
+
+        x = self.norm2(x + ff_output)
+
+        return x
+
+
+# ------------------------------------------------------------------
+# Build the model
+# ------------------------------------------------------------------
+inputs = tf.keras.Input(shape=(SEQUENCE_LENGTH,), dtype=tf.int32)
+
+x = PositionalEmbedding(
+    vocab_size=vocab_size,
+    embedding_dim=EMBEDDING_DIM,
+    max_length=SEQUENCE_LENGTH
+)(inputs)
+
+x = TransformerBlock(
+    embedding_dim=EMBEDDING_DIM,
+    num_heads=NUM_HEADS,      # was EMBEDDING_DIM (128 heads)
+    ff_dim=FF_DIM
+)(x)
+
+outputs = tf.keras.layers.Dense(vocab_size)(x)
+
+model = tf.keras.Model(inputs=inputs, outputs=outputs)
+
+print("\n=================== MODEL =================\n")
+model.summary()
+
+loss_function = tf.keras.losses.SparseCategoricalCrossentropy(
+    from_logits=True
+)
+
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(learning_rate=LEARNING_RATE),
+    loss=loss_function
+)
+
+# ------------------------------------------------------------------
+# Train
+# ------------------------------------------------------------------
+print("\n=================== TRAINING ===============\n")
+
+model.fit(
+    X,
+    Y,
+    batch_size=BATCH_SIZE,
+    epochs=EPOCHS,
+    shuffle=True
+)
+
+model.save("char_transformer.keras")   # was "loaddata1.py"
+print("\nModel saved as char_transformer.keras")
+
+
+# ------------------------------------------------------------------
+# Text generation
+# ------------------------------------------------------------------
+def generate_text(prompt, max_new_tokens=200, temperature=0.8):
+    generated = list(prompt)
+
+    for _ in range(max_new_tokens):
+        context = generated[-SEQUENCE_LENGTH:]
+
+        input_ids = [char_to_id.get(char, 0) for char in context]
+        last_index = len(input_ids) - 1
+
+        # Pad to SEQUENCE_LENGTH so the shape is (1, 64)
+        input_ids = input_ids + [0] * (SEQUENCE_LENGTH - len(input_ids))
+        input_ids = np.array([input_ids], dtype=np.int32)
+
+        predictions = model.predict(input_ids, verbose=0)
+
+        # Take the prediction at the last REAL character, not the padding
+        logits = predictions[0, last_index]
+        logits = logits / temperature
+
+        logits = logits - np.max(logits)
+        probabilities = np.exp(logits)
+        probabilities = np.nan_to_num(probabilities)
+        probabilities = probabilities / probabilities.sum()
+
+        next_id = np.random.choice(vocab_size, p=probabilities)
+        generated.append(id_to_char[next_id])
+
+    return "".join(generated)
+
+
+print("\n=================== GENERATION ===============\n")
+
+prompt = "Artificial intelligence"
+
+result = generate_text(
+    prompt=prompt,
+    max_new_tokens=200,
+    temperature=0.8
+)
+
+print("Prompt:")
+print(prompt)
+
+print("\nGenerated text:")
+print(result)
+
+print("\n=================== DONE =================\n")
